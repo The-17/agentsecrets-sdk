@@ -73,7 +73,7 @@ Set up a project:
 ```bash
 agentsecrets init
 agentsecrets project create my-project
-agentsecrets secrets set STRIPE_KEY=sk_live_...
+agentsecrets secrets set STRIPE_KEY        # type the value at a prompt
 agentsecrets workspace allowlist add api.stripe.com
 agentsecrets proxy start
 ```
@@ -405,6 +405,36 @@ if diff.has_drift:
 client.secrets.push()                # upload local secrets to cloud (encrypted)
 ```
 
+#### Provisioning without handling the value
+
+When the value must not live in your code at all, use these three methods. They
+hand the value to the CLI over stdin or let the CLI mint it, so it never appears
+in argv, shell history, or a process listing. Only `StoredMeta` comes back.
+
+```python
+from agentsecrets import AgentSecrets
+
+with AgentSecrets() as client:
+    # You hold the value (for example, read from a file).
+    meta = client.set_secret("STRIPE_KEY", value, environment="staging")
+
+    # The CLI captures a provider CLI's stdout. Nothing reaches your process.
+    meta = client.set_secret_from_command(
+        "MINTED_KEY", "provider mint-key --json", extract="data.key"
+    )
+
+    # The CLI mints a random value. Nothing outside the vault ever reads it.
+    meta = client.generate_secret("SESSION_SECRET", length=48)
+
+    print(meta.key_name, meta.environment, meta.length, meta.fingerprint)
+```
+
+`StoredMeta` has `key_name`, `environment`, `length`, and `fingerprint`
+(SHA-256, first 12 hex characters). It has no value field.
+
+`AsyncAgentSecrets` exposes the same three methods as coroutines, plus
+`async_set_secret`, `async_set_secret_from_command`, and `async_generate_secret`.
+
 ### Workspaces
 
 ```python
@@ -524,7 +554,7 @@ except AgentSecretsNotRunning:
 except DomainNotAllowed as e:
     print(f"Run: agentsecrets workspace allowlist add {e.domain}")
 except SecretNotFound as e:
-    print(f"Run: agentsecrets secrets set {e.key}=<value>")
+    print(f"Run: agentsecrets secrets set {e.key}")
 except UpstreamError as e:
     # Injection succeeded — the upstream API itself returned an error
     print(f"API returned {e.status_code}: {e.body}")
@@ -534,7 +564,7 @@ except UpstreamError as e:
 |---|---|---|
 | `AgentSecretsNotRunning` | Proxy not running | `agentsecrets proxy start` |
 | `DomainNotAllowed` | Domain not on workspace allowlist | `agentsecrets workspace allowlist add <domain>` |
-| `SecretNotFound` | Key not in active project | `agentsecrets secrets set <KEY>=<value>` |
+| `SecretNotFound` | Key not in active project | `agentsecrets secrets set <KEY>` |
 | `ProxyConnectionError` | Proxy running but unreachable | `agentsecrets proxy status` |
 | `SessionExpired` | Session TTL expired | `agentsecrets login` |
 | `UpstreamError` | Upstream API error (injection succeeded) | Check upstream API docs |

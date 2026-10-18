@@ -45,6 +45,26 @@ class AgentSecretsResponse:
 
 
 # ---------------------------------------------------------------------------
+# Secret provisioning
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class StoredMeta:
+    """Metadata for a stored secret.
+
+    Returned by :meth:`AgentSecrets.set_secret`,
+    :meth:`AgentSecrets.set_secret_from_command`, and
+    :meth:`AgentSecrets.generate_secret`. It structurally **cannot** carry a
+    credential value: the value never travels back from the CLI.
+    """
+
+    key_name: str
+    environment: str = ""
+    length: int = 0
+    fingerprint: str = ""
+
+
+# ---------------------------------------------------------------------------
 # Audit
 # ---------------------------------------------------------------------------
 

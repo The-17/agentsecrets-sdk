@@ -29,8 +29,13 @@ def run(
     *args: str,
     capture: bool = True,
     timeout: float = 30.0,
+    input: str | None = None,
 ) -> CLIResult:
     """Run ``agentsecrets <args>`` and return the output.
+
+    ``input`` is written to the child process's stdin. Use it to hand the CLI
+    a secret value: stdin is not shell history, not argv, and not the process
+    list.
 
     Raises
     ------
@@ -48,6 +53,7 @@ def run(
             capture_output=capture,
             text=True,
             timeout=timeout,
+            input=input,
         )  # noqa: S603
     except subprocess.TimeoutExpired:
         raise CLIError(" ".join(args), -1, "Command timed out")

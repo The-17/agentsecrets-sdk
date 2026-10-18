@@ -20,21 +20,26 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
+
 from typing_extensions import Self
 
+from . import _cli
 from .auth import AuthContext, resolve
 from .call import async_call as _async_call
 from .call import call as _call
+from .errors import CLIError
 from .management.allowlist import AllowlistClient
 from .management.projects import ProjectsClient
 from .management.proxy import ProxyClient
 from .management.secrets import SecretsClient
 from .management.workspaces import WorkspacesClient
-from .models import AgentSecretsResponse, SpawnResult
+from .models import AgentSecretsResponse, SpawnResult, StoredMeta
 from .proxy import DEFAULT_PORT
 from .spawn import spawn as _spawn
 from .spawn import spawn_async as _spawn_async
@@ -73,6 +78,34 @@ def _resolve_agent_identity(
             resolved_agent_token = f"{resolved_agent_id.upper()}_TOKEN"
 
     return resolved_agent_id, resolved_agent_token
+
+
+def _parse_stored_meta(stdout: str, command: str) -> StoredMeta:
+    """Parse the ``secrets set --output json`` envelope into metadata.
+
+    The envelope is ``{"status": "stored", "secrets": [StoredMeta, ...]}``.
+    Anything else raises ``CLIError``: quietly tolerating an unexpected shape
+    would hide a broken CLI/SDK contract.
+    """
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise CLIError(command, 0, f"expected JSON metadata, got: {stdout[:200]}") from exc
+
+    if not isinstance(payload, dict):
+        raise CLIError(command, 0, f"expected a JSON object, got: {stdout[:200]}")
+
+    entries = payload.get("secrets") or []
+    if not entries or not isinstance(entries[0], dict):
+        raise CLIError(command, 0, f"CLI returned no stored secret metadata: {stdout[:200]}")
+
+    entry = entries[0]
+    return StoredMeta(
+        key_name=str(entry.get("key_name", "")),
+        environment=str(entry.get("environment", "")),
+        length=int(entry.get("length", 0)),
+        fingerprint=str(entry.get("fingerprint", "")),
+    )
 
 
 class _BaseClient:
@@ -392,6 +425,190 @@ class _BaseClient:
         return await _spawn_async(command, capture=capture, timeout=timeout)
 
     # ------------------------------------------------------------------
+    # Secret provisioning — the value never passes through argv
+    # ------------------------------------------------------------------
+
+    def _run_secrets_set(
+        self,
+        args: list[str],
+        *,
+        stdin_text: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Run one ``secrets set`` variant and parse its metadata envelope."""
+        self._ensure_open()
+        result = _cli.run(
+            *args,
+            "--output",
+            "json",
+            timeout=self._timeout if timeout is None else timeout,
+            input=stdin_text,
+        )
+        return _parse_stored_meta(result.stdout, " ".join(args))
+
+    def _set_secret(
+        self,
+        key: str,
+        value: str,
+        *,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        args = ["secrets", "set", key, "--stdin"]
+        if environment:
+            args += ["--env", environment]
+        return self._run_secrets_set(args, stdin_text=value + "\n", timeout=timeout)
+
+    def set_secret(
+        self,
+        key: str,
+        value: str,
+        *,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Store a secret value without putting it on a command line.
+
+        The value is written to the ``agentsecrets`` child process's stdin, so
+        it never appears in shell history or a process listing. Only metadata
+        comes back: the value is never echoed, logged, or returned.
+
+        :param key: Secret key name (for example ``"STRIPE_SECRET_KEY"``).
+        :param value: The value to store. It lives in memory only for this call.
+        :param environment: Target environment; defaults to the active one.
+        :param timeout: Seconds to wait for the CLI; defaults to the client timeout.
+        :returns: :class:`StoredMeta` with key name, environment, length, and fingerprint.
+        :raises CLIError: If the CLI exits non-zero or returns an unexpected shape.
+        """
+        return self._set_secret(key, value, environment=environment, timeout=timeout)
+
+    async def async_set_secret(
+        self,
+        key: str,
+        value: str,
+        *,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Async variant of :meth:`set_secret`."""
+        return await asyncio.to_thread(
+            self._set_secret, key, value, environment=environment, timeout=timeout
+        )
+
+    def _set_secret_from_command(
+        self,
+        key: str,
+        command: str,
+        *,
+        extract: str | None = None,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        args = ["secrets", "set", key, "--from-command", command]
+        if extract:
+            args += ["--extract", extract]
+        if environment:
+            args += ["--env", environment]
+        return self._run_secrets_set(args, timeout=timeout)
+
+    def set_secret_from_command(
+        self,
+        key: str,
+        command: str,
+        *,
+        extract: str | None = None,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Store a secret whose value is a command's stdout.
+
+        Use this when a provider CLI mints a credential: the minted value is
+        captured by the ``agentsecrets`` process and never reaches this
+        process, its logs, or its caller.
+
+        :param key: Secret key name to create or update.
+        :param command: Shell command whose stdout is the value.
+        :param extract: Dot-separated JSON path in the output that holds the
+            value (for example ``"data.key"``). Omit when stdout is the value.
+        :param environment: Target environment; defaults to the active one.
+        :param timeout: Seconds to wait for the CLI; defaults to the client timeout.
+        :returns: :class:`StoredMeta` with key name, environment, length, and fingerprint.
+        :raises CLIError: If the CLI exits non-zero or returns an unexpected shape.
+        """
+        return self._set_secret_from_command(
+            key, command, extract=extract, environment=environment, timeout=timeout
+        )
+
+    async def async_set_secret_from_command(
+        self,
+        key: str,
+        command: str,
+        *,
+        extract: str | None = None,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Async variant of :meth:`set_secret_from_command`."""
+        return await asyncio.to_thread(
+            self._set_secret_from_command,
+            key,
+            command,
+            extract=extract,
+            environment=environment,
+            timeout=timeout,
+        )
+
+    def _generate_secret(
+        self,
+        key: str,
+        *,
+        length: int = 32,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        args = ["secrets", "set", key, "--generate", "--length", str(length)]
+        if environment:
+            args += ["--env", environment]
+        return self._run_secrets_set(args, timeout=timeout)
+
+    def generate_secret(
+        self,
+        key: str,
+        *,
+        length: int = 32,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Mint a random value, store it, and return metadata only.
+
+        Nothing outside the vault ever reads the value, so it is never
+        displayed and never returned.
+
+        :param key: Secret key name to create or update.
+        :param length: Value length in bytes (default 32).
+        :param environment: Target environment; defaults to the active one.
+        :param timeout: Seconds to wait for the CLI; defaults to the client timeout.
+        :returns: :class:`StoredMeta` with key name, environment, length, and fingerprint.
+        :raises CLIError: If the CLI exits non-zero or returns an unexpected shape.
+        """
+        return self._generate_secret(
+            key, length=length, environment=environment, timeout=timeout
+        )
+
+    async def async_generate_secret(
+        self,
+        key: str,
+        *,
+        length: int = 32,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Async variant of :meth:`generate_secret`."""
+        return await asyncio.to_thread(
+            self._generate_secret, key, length=length, environment=environment, timeout=timeout
+        )
+
+    # ------------------------------------------------------------------
     # Status
     # ------------------------------------------------------------------
 
@@ -602,6 +819,56 @@ class AsyncAgentSecrets(_BaseClient):
         Delegates to :meth:`spawn_async`.
         """
         return await self.spawn_async(command, capture=capture, timeout=timeout)
+
+    async def set_secret(  # type: ignore[override]
+        self,
+        key: str,
+        value: str,
+        *,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Store a secret from stdin (async).
+
+        Delegates to :meth:`async_set_secret`; see
+        :meth:`AgentSecrets.set_secret` for the security contract.
+        """
+        return await self.async_set_secret(
+            key, value, environment=environment, timeout=timeout
+        )
+
+    async def set_secret_from_command(  # type: ignore[override]
+        self,
+        key: str,
+        command: str,
+        *,
+        extract: str | None = None,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Store a command's stdout as a secret (async).
+
+        Delegates to :meth:`async_set_secret_from_command`.
+        """
+        return await self.async_set_secret_from_command(
+            key, command, extract=extract, environment=environment, timeout=timeout
+        )
+
+    async def generate_secret(  # type: ignore[override]
+        self,
+        key: str,
+        *,
+        length: int = 32,
+        environment: str | None = None,
+        timeout: float | None = None,
+    ) -> StoredMeta:
+        """Mint and store a random value (async).
+
+        Delegates to :meth:`async_generate_secret`.
+        """
+        return await self.async_generate_secret(
+            key, length=length, environment=environment, timeout=timeout
+        )
 
     async def __aenter__(self) -> Self:
         self._ensure_open()

@@ -51,6 +51,7 @@ from .models import (
     SecretKey,
     SpawnResult,
     StatusResult,
+    StoredMeta,
     SyncResult,
     Workspace,
 )
@@ -117,6 +118,7 @@ __all__ = [
     "SecretKey",
     "SpawnResult",
     "StatusResult",
+    "StoredMeta",
     "SyncResult",
     "Workspace",
 ]

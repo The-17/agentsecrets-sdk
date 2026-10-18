@@ -133,3 +133,6 @@ temp/
 learning/
 docs/dev/
 
+# ----- Agent instructions (local-only, shared via Artifacts) -----
+/AGENTS.md
+

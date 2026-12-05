@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 
 
 class Settings:
@@ -16,8 +17,64 @@ class Settings:
         self.workspace = os.environ.get("AGENTSECRETS_WORKSPACE")
         self.project = os.environ.get("AGENTSECRETS_PROJECT")
         self._environment = os.environ.get("AGENTSECRETS_ENV") or os.environ.get("AS_ENV")
-        self._mode: str | None = None
+        self._mode: str | None = self._mode_from_env()
         self._cloud_resolver_url: str | None = None
+
+        has_token = bool(
+            os.environ.get("AGENTSECRETS_TOKEN") or os.environ.get("AS_AGENT_TOKEN")
+        )
+        if self._mode == "cloud":
+            warnings.warn(
+                "AgentSecrets: cloud mode is explicitly enabled by the environment. "
+                "Calls route through the cloud resolver and are billed to the "
+                "workspace bound to the workload token.",
+                stacklevel=2,
+            )
+        elif has_token:
+            warnings.warn(
+                "AgentSecrets: a workload token is present but no mode was chosen "
+                "explicitly, so the SDK stays local. Set AGENTSECRETS_MODE=cloud or "
+                "AGENTSECRETS_USE_CLOUD=1 to route through the cloud resolver.",
+                stacklevel=2,
+            )
+
+    @staticmethod
+    def _mode_from_env() -> str | None:
+        """Read an explicit mode from the environment, or ``None``.
+
+        Precedence matches the CLI: ``AGENTSECRETS_MODE`` wins over
+        ``AGENTSECRETS_USE_CLOUD``. A workload token in the environment does
+        *not* select cloud here. Token presence is the CLI router's lowest
+        fallback, and only the CLI (which also reads project and global config)
+        can apply it correctly. The SDK stays out of that decision unless the
+        caller asked explicitly, so a stray token cannot move a local workflow
+        onto a billed cloud path.
+        """
+        env_mode = (os.environ.get("AGENTSECRETS_MODE") or "").strip().lower()
+        env_cloud = (os.environ.get("AGENTSECRETS_USE_CLOUD") or "").strip().lower()
+
+        implied: str | None = None
+        if env_cloud in ("true", "1"):
+            implied = "cloud"
+        elif env_cloud in ("false", "0"):
+            implied = "local"
+        elif env_cloud:
+            raise ValueError(
+                f"AGENTSECRETS_USE_CLOUD must be true, 1, false or 0, got {env_cloud!r}"
+            )
+
+        if env_mode:
+            if env_mode not in ("local", "cloud"):
+                raise ValueError(
+                    f"AGENTSECRETS_MODE must be 'local' or 'cloud', got {env_mode!r}"
+                )
+            if implied is not None and implied != env_mode:
+                raise ValueError(
+                    f"AGENTSECRETS_MODE={env_mode!r} conflicts with "
+                    f"AGENTSECRETS_USE_CLOUD; set only one"
+                )
+            return env_mode
+        return implied
 
     @property
     def environment(self) -> str | None:
@@ -40,15 +97,14 @@ class Settings:
 
     @property
     def mode(self) -> str:
-        """Resolution mode: 'local' (offline OS Keychain proxy) or 'cloud' (Cloud Resolver)."""
+        """Resolution mode: 'local' (offline OS Keychain proxy) or 'cloud' (Cloud Resolver).
+
+        This is the *effective* mode. When nothing was chosen explicitly it
+        reports 'local', but :attr:`explicit_mode` stays ``None``, which tells
+        ``call()`` to let the CLI router decide — including its token fallback.
+        """
         if self._mode is not None:
             return self._mode
-
-        env_use_cloud = os.environ.get("AGENTSECRETS_USE_CLOUD", "").lower() in ("true", "1")
-        has_cloud_token = bool(os.environ.get("AGENTSECRETS_TOKEN") or os.environ.get("AS_AGENT_TOKEN"))
-
-        if env_use_cloud or has_cloud_token:
-            return "cloud"
         return "local"
 
     @mode.setter
@@ -56,6 +112,11 @@ class Settings:
         if value not in ("local", "cloud"):
             raise ValueError("mode must be either 'local' or 'cloud'")
         self._mode = value
+
+    @property
+    def explicit_mode(self) -> str | None:
+        """The mode the caller chose, or ``None`` to defer to the CLI router."""
+        return self._mode
 
     @property
     def use_cloud(self) -> bool:
@@ -69,10 +130,9 @@ class Settings:
     def cloud_resolver_url(self) -> str:
         if self._cloud_resolver_url:
             return self._cloud_resolver_url
-        return os.environ.get(
-            "AGENTSECRETS_CLOUD_RESOLVER_URL",
-            os.environ.get("AGENTSECRETS_API_URL", "https://secrets-api-orpin.vercel.app/api"),
-        )
+        # One resolver host. No environment variable or config file can move
+        # credential resolution or billing off the official service.
+        return "https://resolver.agentsecrets.tech"
 
     @cloud_resolver_url.setter
     def cloud_resolver_url(self, value: str) -> None:

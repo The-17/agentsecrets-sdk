@@ -17,7 +17,6 @@ lives in ``test_call_http.py``.
 from __future__ import annotations
 
 import json
-import warnings
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -118,7 +117,8 @@ class TestBuildCallArgs:
         args = _build_call_args(URL)
         # No credential-injection flags present.
         for flag in ("--bearer", "--basic", "--header", "--query",
-                     "--body-field", "--form-field", "--token", "--body"):
+                     "--body-field", "--form-field", "--token", "--body",
+                     "--set-header", "--mode"):
             assert _values_for(args, flag) == []
 
     def test_agent_id_has_no_flag_today(self) -> None:
@@ -127,14 +127,20 @@ class TestBuildCallArgs:
         assert "claude-session-123" not in args
         assert "--agent-id" not in args
 
-    def test_forward_headers_warn_and_are_dropped(self) -> None:
-        """Arbitrary forward headers have no binary flag yet -> warn, drop."""
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            args = _build_call_args(URL, headers={"X-Trace-Id": "abc123"})
-        assert any("not yet supported" in str(w.message) for w in caught)
-        assert "X-Trace-Id" not in args
-        assert "abc123" not in args
+    def test_forward_headers_map_to_set_header(self) -> None:
+        """Plain forward headers go to ``--set-header``, not a secret lookup."""
+        args = _build_call_args(URL, headers={"X-Trace-Id": "abc123"})
+        assert _values_for(args, "--set-header") == ["X-Trace-Id=abc123"]
+        # They must not be routed through the secret-injection flag.
+        assert _values_for(args, "--header") == []
+
+    def test_explicit_mode_is_forwarded(self) -> None:
+        assert _values_for(_build_call_args(URL, mode="local"), "--mode") == ["local"]
+        assert _values_for(_build_call_args(URL, mode="cloud"), "--mode") == ["cloud"]
+
+    def test_unspecified_mode_lets_router_decide(self) -> None:
+        """No --mode means the binary's full precedence applies."""
+        assert _values_for(_build_call_args(URL), "--mode") == []
 
 
 class TestParseCallStdout:

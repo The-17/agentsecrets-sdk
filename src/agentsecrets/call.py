@@ -11,6 +11,10 @@ and parses the result — it never sees a credential value.
 In cloud mode, the SDK communicates directly with the AgentSecrets cloud API
 to perform authenticated calls, eliminating the need for a local binary.
 
+Call flags mirror the ``agentsecrets call`` binary: plain forward headers map to
+``--set-header``, and an explicit ``mode`` (``local``/``cloud``) maps to
+``--mode``. ``headers=`` is forwarded, never dropped.
+
 Forward-compatibility: today ``agentsecrets call`` prints ``HTTP <code>`` and
 the body as plain text (no response headers).  When the binary grows a
 ``--output json`` flag, :func:`_binary_supports_json_call` detects it and this
@@ -24,21 +28,23 @@ import json
 import re
 import subprocess
 import time
-import warnings
+import urllib.parse
 from functools import lru_cache
 from typing import Any
 
 import httpx
 
+from .config import settings
 from .errors import (
+    AgentSecretsError,
     CLIError,
     DomainNotAllowed,
     SecretNotFound,
     UpstreamError,
 )
 from .models import AgentSecretsResponse
+from .pop import RESOLVE_PATH, merge_proof_headers
 from .proxy import find_binary
-from .config import settings
 
 # ---------------------------------------------------------------------------
 # Argv construction — SDK params -> `agentsecrets call` flags
@@ -60,12 +66,18 @@ def _build_call_args(
     agent_id: str | None = None,
     agent_token: str | None = None,
     output_json: bool = False,
+    mode: str | None = None,
 ) -> list[str]:
     """Translate call parameters into ``agentsecrets call`` CLI arguments.
 
     Values passed for ``bearer`` / ``basic`` / ``header`` / ``query`` /
     ``body_field`` / ``form_field`` are secret **key names**, not secret
     values — the binary resolves them from the keychain.
+
+    ``headers`` (plain, non-secret forward headers) map to the binary's
+    ``--set-header Name=Value`` flag. ``mode`` (``local`` or ``cloud``) maps to
+    ``--mode`` and pins this single call; ``None`` leaves the decision to the
+    binary's router so its full precedence applies.
 
     When ``output_json`` is true, ``--output json`` is appended so the binary
     emits the structured envelope (real response headers, authoritative
@@ -104,17 +116,16 @@ def _build_call_args(
     if output_json:
         args += ["--output", "json"]
 
-    # `headers` (arbitrary forward headers) and `agent_id` have no equivalent
-    # flag on today's binary. They are accepted for API stability and restored
-    # once the binary exposes them (see module docstring). Warn once so callers
-    # relying on them are not silently surprised.
+    # Plain forward headers carry no secret lookup: they go to --set-header.
+    # They are distinct from `header` above, whose values are secret key names.
     if headers:
-        warnings.warn(
-            "Forward headers (headers=...) are not yet supported by the "
-            "'agentsecrets call' binary and will be ignored. This will be "
-            "restored when the binary adds header forwarding.",
-            stacklevel=3,
-        )
+        for name, value in headers.items():
+            args += ["--set-header", f"{name}={value}"]
+
+    # Only forward an explicit mode. Leaving it off lets the binary's router
+    # apply its full precedence (flag, env, project, global, token, local).
+    if mode:
+        args += ["--mode", mode]
 
     return args
 
@@ -398,6 +409,7 @@ def call(
     agent_id: str | None = None,
     agent_token: str | None = None,
     timeout: float = 30.0,
+    mode: str | None = None,
 ) -> AgentSecretsResponse:
     """Make an authenticated API call.
 
@@ -413,8 +425,9 @@ def call(
     body:
         Request body — dict (JSON-encoded), str, or bytes.
     headers:
-        Extra (non-auth) forward headers.  **Not yet supported** by the binary;
-        ignored with a warning until header forwarding lands (see module docs).
+        Extra (non-secret) forward headers, sent as plain headers via
+        ``--set-header``.  Distinct from ``header`` below, whose values are
+        secret key names.
     bearer / basic / header / query / body_field / form_field:
         Credential injection parameters.  Values are secret **key names**,
         never secret values.
@@ -426,6 +439,10 @@ def call(
         Agent token, passed as ``--token``.
     timeout:
         Maximum seconds to wait for the binary (local mode) or API request (cloud mode).
+    mode:
+        Pin this single call to ``"local"`` or ``"cloud"``.  ``None`` (the
+        default) honors an explicit ``settings.mode`` and otherwise lets the
+        binary's router decide, which includes its token fallback.
 
     Returns
     -------
@@ -437,8 +454,10 @@ def call(
     which reuses a running proxy or starts a transient one for this call.
     In cloud mode, authentication is handled via the AgentSecrets cloud API.
     """
-    # Check if we're in cloud mode
-    if getattr(settings, 'mode', 'local') == 'cloud':
+    effective_mode = mode if mode is not None else settings.explicit_mode
+
+    # Explicit cloud: use the SDK's direct cloud path.
+    if effective_mode == "cloud":
         return _call_via_cloud_api(
             url,
             method=method,
@@ -455,54 +474,12 @@ def call(
             timeout=timeout,
         )
 
-    # Local mode: delegate to binary (existing behavior)
-    if getattr(settings, 'mode', 'local') != 'cloud':
-        binary = find_binary()
-        use_json = _binary_supports_json_call()
-        args = _build_call_args(
-            url,
-            method=method,
-            body=body,
-            headers=headers,
-            bearer=bearer,
-            basic=basic,
-            header=header,
-            query=query,
-            body_field=body_field,
-            form_field=form_field,
-            agent_id=agent_id,
-            agent_token=agent_token,
-            output_json=use_json,
-        )
-
-        start = time.monotonic()
-        try:
-            result = subprocess.run(
-                [binary, *args],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )  # noqa: S603
-        except subprocess.TimeoutExpired:
-            raise CLIError("call", -1, "Command timed out")
-        duration_ms = int((time.monotonic() - start) * 1000)
-
-        if use_json:
-            return _dispatch_json_result(
-                result.stdout or "",
-                result.stderr or "",
-                result.returncode,
-                url,
-                duration_ms,
-            )
-
-        if result.returncode != 0:
-            raise _map_call_error(result.stderr or "", result.returncode, url)
-
-        return _parse_call_stdout(result.stdout or "", duration_ms)
-
-    # Cloud mode: delegate to cloud API
-    return _call_via_cloud_api(
+    # Local (explicit or defaulted): delegate to the binary. An explicit mode
+    # is pinned with --mode so a stray token cannot override the caller's ask;
+    # an unspecified mode passes nothing and the binary's router decides.
+    binary = find_binary()
+    use_json = _binary_supports_json_call()
+    args = _build_call_args(
         url,
         method=method,
         body=body,
@@ -515,8 +492,35 @@ def call(
         form_field=form_field,
         agent_id=agent_id,
         agent_token=agent_token,
-        timeout=timeout,
+        output_json=use_json,
+        mode=effective_mode,
     )
+
+    start = time.monotonic()
+    try:
+        result = subprocess.run(
+            [binary, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )  # noqa: S603
+    except subprocess.TimeoutExpired:
+        raise CLIError("call", -1, "Command timed out")
+    duration_ms = int((time.monotonic() - start) * 1000)
+
+    if use_json:
+        return _dispatch_json_result(
+            result.stdout or "",
+            result.stderr or "",
+            result.returncode,
+            url,
+            duration_ms,
+        )
+
+    if result.returncode != 0:
+        raise _map_call_error(result.stderr or "", result.returncode, url)
+
+    return _parse_call_stdout(result.stdout or "", duration_ms)
 
 
 # ---------------------------------------------------------------------------
@@ -539,10 +543,12 @@ async def async_call(
     agent_id: str | None = None,
     agent_token: str | None = None,
     timeout: float = 30.0,
+    mode: str | None = None,
 ) -> AgentSecretsResponse:
     """Async variant of :func:`call` (same parameters and semantics)."""
-    # Check if we're in cloud mode
-    if getattr(settings, 'mode', 'local') == 'cloud':
+    effective_mode = mode if mode is not None else settings.explicit_mode
+
+    if effective_mode == "cloud":
         return await _async_call_via_cloud_api(
             url,
             method=method,
@@ -559,7 +565,7 @@ async def async_call(
             timeout=timeout,
         )
 
-    # Local mode: delegate to binary (existing behavior)
+    # Local (explicit or defaulted): delegate to binary.
     binary = find_binary()
     use_json = _binary_supports_json_call()
     args = _build_call_args(
@@ -576,6 +582,7 @@ async def async_call(
         agent_id=agent_id,
         agent_token=agent_token,
         output_json=use_json,
+        mode=effective_mode,
     )
 
     start = time.monotonic()
@@ -609,6 +616,133 @@ async def async_call(
 
     return _parse_call_stdout(stdout, duration_ms)
 
+def _normalize_body(body: Any) -> str:
+    if body is None:
+        return ""
+    if isinstance(body, bytes):
+        return body.decode("utf-8", errors="replace")
+    if isinstance(body, str):
+        return body
+    return json.dumps(body)
+
+
+def _set_dotted(obj: dict[str, Any], dotted: str, value: str) -> None:
+    parts = [part for part in dotted.split(".") if part]
+    if not parts:
+        raise AgentSecretsError("body_field path must not be empty")
+    cursor = obj
+    for part in parts[:-1]:
+        current = cursor.get(part)
+        if not isinstance(current, dict):
+            current = {}
+            cursor[part] = current
+        cursor = current
+    cursor[parts[-1]] = value
+
+
+def _has_header(headers: dict[str, str], name: str) -> bool:
+    wanted = name.lower()
+    return any(str(k).lower() == wanted for k in headers)
+
+
+def _build_resolver_payload(
+    url: str,
+    *,
+    method: str,
+    body: Any,
+    headers: dict[str, str] | None,
+    bearer: str | None,
+    basic: str | None,
+    header: dict[str, str] | None,
+    query: dict[str, str] | None,
+    body_field: dict[str, str] | None,
+    form_field: dict[str, str] | None,
+    agent_id: str | None,
+) -> dict[str, Any]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise AgentSecretsError("cloud mode requires an https:// target URL")
+    if basic:
+        raise AgentSecretsError("basic injection is not supported in cloud mode; use local mode")
+    if query:
+        raise AgentSecretsError("query injection is not supported in cloud mode; use local mode")
+
+    out_headers = dict(headers or {})
+    out_body = _normalize_body(body)
+
+    if bearer:
+        out_headers["Authorization"] = "Bearer {{" + bearer + "}}"
+    for name, key_name in (header or {}).items():
+        out_headers[name] = "{{" + key_name + "}}"
+
+    if body_field:
+        try:
+            parsed_body = json.loads(out_body) if out_body else {}
+        except json.JSONDecodeError as exc:
+            raise AgentSecretsError("body_field injection requires a JSON object body") from exc
+        if not isinstance(parsed_body, dict):
+            raise AgentSecretsError("body_field injection requires a JSON object body")
+        for path, key_name in body_field.items():
+            _set_dotted(parsed_body, path, "{{" + key_name + "}}")
+        out_body = json.dumps(parsed_body, separators=(",", ":"))
+        if not _has_header(out_headers, "Content-Type"):
+            out_headers["Content-Type"] = "application/json"
+
+    if form_field:
+        params = dict(urllib.parse.parse_qsl(out_body, keep_blank_values=True))
+        for name, key_name in form_field.items():
+            params[name] = "{{" + key_name + "}}"
+        out_body = urllib.parse.urlencode(params)
+        if not _has_header(out_headers, "Content-Type"):
+            out_headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    payload: dict[str, Any] = {
+        "target_url": url,
+        "method": method.upper(),
+        "headers": out_headers,
+        "body": out_body,
+    }
+    if agent_id:
+        payload["agent_id"] = agent_id
+
+    scope: dict[str, str] = {}
+    if settings.environment:
+        scope["environment"] = settings.environment
+    if settings.workspace:
+        scope["workspace_id"] = settings.workspace
+    if settings.project:
+        scope["project_id"] = settings.project
+    if scope:
+        payload["scope"] = scope
+    return payload
+
+
+def _resolve_token(agent_token: str | None) -> str:
+    token = agent_token or settings.token
+    if not token:
+        raise AgentSecretsError("cloud mode needs a workload token: set AGENTSECRETS_TOKEN")
+    return token
+
+
+def _sanitize(text: str, token: str) -> str:
+    return text.replace(token, "[REDACTED]")
+
+
+def _parse_resolver_result(data: Any) -> AgentSecretsResponse:
+    if not isinstance(data, dict):
+        raise AgentSecretsError("cloud resolver returned an invalid result")
+    try:
+        status_code = int(data["status_code"])
+        body = str(data.get("body", ""))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AgentSecretsError("cloud resolver result is missing status_code or body") from exc
+    return AgentSecretsResponse(
+        status_code=status_code,
+        headers=_flatten_headers(data.get("headers")),
+        body=body.encode("utf-8"),
+        redacted=bool(data.get("redacted", False)),
+    )
+
 
 def _call_via_cloud_api(
     url: str,
@@ -626,83 +760,43 @@ def _call_via_cloud_api(
     agent_token: str | None = None,
     timeout: float = 30.0,
 ) -> AgentSecretsResponse:
-    """Make an authenticated API call via the cloud API.
-
-    Communicates directly with the AgentSecrets cloud API to perform
-    authenticated calls, eliminating the need for a local binary.
-    """
-    import os
-
-    # Determine cloud API base URL
-    base_url = os.environ.get("AGENTSECRETS_API_URL", "https://secrets-api-orpin.vercel.app/api")
-
-    # Prepare request payload
-    payload: dict[str, Any] = {}
-    if body is not None:
-        if isinstance(body, bytes):
-            payload["body"] = body.decode("utf-8", errors="replace")
-        elif isinstance(body, str):
-            payload["body"] = body
-        else:
-            payload["body"] = json.dumps(body)
-
-    if headers:
-        payload["headers"] = headers
-    if bearer:
-        payload["bearer"] = bearer
-    if basic:
-        payload["basic"] = basic
-    if header:
-        payload["header"] = header
-    if query:
-        payload["query"] = query
-    if body_field:
-        payload["body_field"] = body_field
-    if form_field:
-        payload["form_field"] = form_field
-    if agent_id:
-        payload["agent_id"] = agent_id
-    if agent_token:
-        payload["agent_token"] = agent_token
-
-    payload["method"] = method.upper()
-    payload["url"] = url
-
-    # Get authentication token
-    token = agent_token or os.environ.get("AS_AGENT_TOKEN")
-    auth_headers = {}
-    if token:
-        auth_headers["Authorization"] = f"Bearer {token}"
-
-    # Make request to cloud API
-    import httpx
-
+    """Call the pinned resolver directly. No binary or keychain is needed."""
+    token = _resolve_token(agent_token)
+    payload = _build_resolver_payload(
+        url, method=method, body=body, headers=headers, bearer=bearer, basic=basic,
+        header=header, query=query, body_field=body_field, form_field=form_field,
+        agent_id=agent_id,
+    )
+    request_headers = merge_proof_headers(
+        {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "User-Agent": "agentsecrets-python-sdk",
+        },
+        method.upper(),
+        RESOLVE_PATH,
+    )
     try:
         response = httpx.post(
-            f"{base_url}/v1/call",
+            settings.cloud_resolver_url.rstrip("/") + RESOLVE_PATH,
             json=payload,
-            headers={
-                "Content-Type": "application/json",
-                **auth_headers
-            },
-            timeout=timeout
+            headers=request_headers,
+            timeout=timeout,
+            follow_redirects=False,
         )
+    except httpx.TimeoutException as exc:
+        raise CLIError("call", -1, "cloud resolver timed out") from exc
+    except httpx.RequestError as exc:
+        raise CLIError("call", -1, "cloud resolver is unreachable") from exc
 
-        # Parse JSON response envelope (same format as binary --output json)
-        if response.headers.get("content-type", "").startswith("application/json"):
-            envelope = response.json()
-            return _parse_call_json_envelope(envelope, 0)  # duration from envelope
-        else:
-            # Fallback for non-JSON responses
-            text = response.text
-            return _parse_call_stdout(text, 0)
+    if response.status_code != 200:
+        detail = _sanitize(response.text[:500], token)
+        raise CLIError("call", response.status_code, detail)
 
-    except httpx.TimeoutException:
-        raise CLIError("call", -1, "Command timed out")
-    except httpx.RequestError as e:
-        raise CLIError("call", -1, f"Cloud API request failed: {str(e)}")
-    except (json.JSONDecodeError, ValueError) as e:
-        raise CLIError("call", -1, f"Invalid response from cloud API: {str(e)}")
+    try:
+        return _parse_resolver_result(response.json())
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise AgentSecretsError("cloud resolver returned non-JSON") from exc
 
 
 async def _async_call_via_cloud_api(
@@ -721,80 +815,38 @@ async def _async_call_via_cloud_api(
     agent_token: str | None = None,
     timeout: float = 30.0,
 ) -> AgentSecretsResponse:
-    """Make an authenticated API call via the cloud API (async variant).
-
-    Communicates directly with the AgentSecrets cloud API to perform
-    authenticated calls, eliminating the need for a local binary.
-    """
-    import os
-
-    # Determine cloud API base URL
-    base_url = os.environ.get("AGENTSECRETS_API_URL", "https://secrets-api-orpin.vercel.app/api")
-
-    # Prepare request payload
-    payload: dict[str, Any] = {}
-    if body is not None:
-        if isinstance(body, bytes):
-            payload["body"] = body.decode("utf-8", errors="replace")
-        elif isinstance(body, str):
-            payload["body"] = body
-        else:
-            payload["body"] = json.dumps(body)
-
-    if headers:
-        payload["headers"] = headers
-    if bearer:
-        payload["bearer"] = bearer
-    if basic:
-        payload["basic"] = basic
-    if header:
-        payload["header"] = header
-    if query:
-        payload["query"] = query
-    if body_field:
-        payload["body_field"] = body_field
-    if form_field:
-        payload["form_field"] = form_field
-    if agent_id:
-        payload["agent_id"] = agent_id
-    if agent_token:
-        payload["agent_token"] = agent_token
-
-    payload["method"] = method.upper()
-    payload["url"] = url
-
-    # Get authentication token
-    token = agent_token or os.environ.get("AS_AGENT_TOKEN")
-    auth_headers = {}
-    if token:
-        auth_headers["Authorization"] = f"Bearer {token}"
-
-    # Make request to cloud API
-    import httpx
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    token = _resolve_token(agent_token)
+    payload = _build_resolver_payload(
+        url, method=method, body=body, headers=headers, bearer=bearer, basic=basic,
+        header=header, query=query, body_field=body_field, form_field=form_field,
+        agent_id=agent_id,
+    )
+    request_headers = merge_proof_headers(
+        {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "User-Agent": "agentsecrets-python-sdk",
+        },
+        method.upper(),
+        RESOLVE_PATH,
+    )
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         try:
             response = await client.post(
-                f"{base_url}/v1/call",
+                settings.cloud_resolver_url.rstrip("/") + RESOLVE_PATH,
                 json=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    **auth_headers
-                }
+                headers=request_headers,
             )
+        except httpx.TimeoutException as exc:
+            raise CLIError("call", -1, "cloud resolver timed out") from exc
+        except httpx.RequestError as exc:
+            raise CLIError("call", -1, "cloud resolver is unreachable") from exc
 
-            # Parse JSON response envelope (same format as binary --output json)
-            if response.headers.get("content-type", "").startswith("application/json"):
-                envelope = response.json()
-                return _parse_call_json_envelope(envelope, 0)  # duration from envelope
-            else:
-                # Fallback for non-JSON responses
-                text = response.text
-                return _parse_call_stdout(text, 0)
+    if response.status_code != 200:
+        detail = _sanitize(response.text[:500], token)
+        raise CLIError("call", response.status_code, detail)
 
-        except httpx.TimeoutException:
-            raise CLIError("call", -1, "Command timed out")
-        except httpx.RequestError as e:
-            raise CLIError("call", -1, f"Cloud API request failed: {str(e)}")
-        except (json.JSONDecodeError, ValueError) as e:
-            raise CLIError("call", -1, f"Invalid response from cloud API: {str(e)}")
+    try:
+        return _parse_resolver_result(response.json())
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise AgentSecretsError("cloud resolver returned non-JSON") from exc

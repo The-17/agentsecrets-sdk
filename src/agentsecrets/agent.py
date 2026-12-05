@@ -7,7 +7,7 @@ from typing import Any
 from ._cli import run
 from .client import AgentSecrets
 from .errors import AgentSecretsError
-from .models import AgentCapabilities, AgentToken, IssuedAgentToken, AgentSecretsResponse
+from .models import AgentCapabilities, AgentSecretsResponse, AgentToken, IssuedAgentToken
 
 
 class Agent:
@@ -111,6 +111,10 @@ def list_agents(project: str | None = None) -> list[Agent]:
     return _parse_agent_list(result.stdout)
 
 
+# `agent.list()` is the natural SDK spelling and is part of the published API.
+list = list_agents
+
+
 def get(name: str) -> Agent:
     """Retrieve a registered agent by name."""
     agent_list = list_agents()
@@ -144,7 +148,7 @@ def create(
 
     result = run(*args)
     parsed = _parse_registration_or_issue(result.stdout)
-    
+
     agent_name = parsed.get("name", name)
     scope = parsed.get("scope", "workspace")
     project_id = None if scope == "workspace" else scope
@@ -202,7 +206,7 @@ def issue_token(
 
     result = run(*args)
     parsed = _parse_registration_or_issue(result.stdout)
-    
+
     agent_obj = Agent(name=agent_name)
     return IssuedAgentToken(
         agent=agent_obj,
@@ -265,23 +269,23 @@ def _parse_agent_list(output: str) -> list[Agent]:
         line_stripped = line.strip()
         if not line_stripped or line_stripped.startswith("AGENT") or line_stripped.startswith("─") or "No agents found" in line_stripped:
             continue
-        
+
         # Fixed-width column parsing matching Go formatting
         name = line[0:20].strip()
         scope = line[20:36].strip()
         tokens_str = line[36:45].strip()
         last_used = line[45:71].strip()
         registered = line[71:].strip()
-        
+
         try:
             token_count = int(tokens_str)
         except ValueError:
             token_count = 0
-            
+
         project_id = None
         if scope and scope != "workspace":
             project_id = scope
-            
+
         agents.append(
             Agent(
                 name=name,
@@ -301,7 +305,7 @@ def _parse_registration_or_issue(output: str) -> dict[str, str]:
         line_stripped = line.strip()
         if not line_stripped:
             continue
-        
+
         # Check standard labels
         for label in ["Name", "Scope", "Token", "Agent", "Expires", "Label"]:
             if line_stripped.startswith(label):
@@ -318,7 +322,7 @@ def _parse_token_list(output: str) -> list[AgentToken]:
         line_stripped = line.strip()
         if not line_stripped or line_stripped.startswith("TOKEN ID") or line_stripped.startswith("─") or "No tokens found" in line_stripped:
             continue
-        
+
         # Fixed-width slicing matching Go token list output formatting
         token_id = line[0:20].strip()
         label = line[20:36].strip()
@@ -332,7 +336,7 @@ def _parse_token_list(output: str) -> list[AgentToken]:
             expires = None
         if last_used == "never":
             last_used = None
-            
+
         tokens.append(
             AgentToken(
                 id=token_id,

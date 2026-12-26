@@ -521,11 +521,27 @@ AGENTSECRETS_PROJECT=payments            # override active project
 
 ---
 
-## CI/CD and Production (Coming Soon)
+## CI/CD and Production (Cloud Mode)
 
-On machines where you cannot run the CLI interactively — CI/CD pipelines, production servers, Docker containers — you will soon be able to use a service token instead of the local proxy.
+On machines where you cannot run the CLI interactively, enable cloud mode. The SDK sends `{{KEY}}` handles and a workload token directly to the pinned cloud resolver at `https://resolver.agentsecrets.tech`. No CLI binary or OS keychain is needed.
 
-This path is currently on the roadmap and will allow the SDK to authenticate directly to the AgentSecrets cloud resolver.
+```bash
+export AGENTSECRETS_MODE=cloud
+export AGENTSECRETS_TOKEN=<workload-token>
+export AGENTSECRETS_POP_SEED=<base64-32-byte-ed25519-seed>  # optional PoP key
+```
+
+```python
+from agentsecrets import AgentSecrets
+
+with AgentSecrets() as client:
+    response = client.call(
+        "https://api.stripe.com/v1/balance",
+        bearer="STRIPE_KEY"
+    )
+```
+
+`AGENTSECRETS_USE_CLOUD=1` also enables cloud mode, and `AS_AGENT_TOKEN` is an alias for the workload token. A workload token alone does not select cloud mode. Cloud mode requires an `https://` target URL and rejects `basic` and `query` injection. See [MIGRATION.md](MIGRATION.md) for the full v3-to-v4 upgrade details.
 
 ---
 
@@ -576,52 +592,9 @@ All exceptions extend `AgentSecretsError`.
 
 ---
 
-## Upgrading from v2.x
+## Upgrading from v3.x
 
-SDK v3.0 is **fully backward compatible** with v2.0. Your existing code continues to work.
-
-### Recommended Upgrades
-
-#### Use Context Managers (Resource Cleanup)
-**Before (v2.x — still works but leaks sockets in long-running services):**
-```python
-client = AgentSecrets()
-response = client.call(...)
-# client never cleaned up
-```
-
-**After (v3.x — recommended):**
-```python
-with AgentSecrets() as client:
-    response = client.call(...)
-# connection pool closed automatically
-```
-
-#### Async Code: Use `AsyncAgentSecrets`
-**Before (v2.x):**
-```python
-client = AgentSecrets()
-response = await client.async_call(...)
-```
-
-**After (v3.x — cleaner):**
-```python
-async with AsyncAgentSecrets() as client:
-    response = await client.call(...)  # Note: call, not async_call
-```
-
-#### Private Imports
-If you were importing internal modules (bad practice, but some users do):
-```python
-# v2.x
-from agentsecrets.call import call  # �� ❌  Broke in v3.0
-from agentsecrets._call import call  # �� ❌  Also broke (moved to internal/)
-
-# v3.x (don't do this — use public API)
-from agentsecrets.internal._call import call  # Works but unsupported
-```
-
-**Solution**: Use the public `AgentSecrets` client. If you need lower-level access, file an issue.
+SDK v4.0.0 keeps the public `AgentSecrets` and `AsyncAgentSecrets` API and adds cloud mode for environments without a local CLI. See [MIGRATION.md](MIGRATION.md) for mode selection, workload tokens, proof-of-possession headers, and cloud mode limits.
 
 ---
 

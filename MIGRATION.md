@@ -1,48 +1,39 @@
-# Migrating from SDK v2.x to v3.x
+# Migrating from SDK v3.x to v4.x
 
-## No Breaking Changes
-SDK v3.0 is **fully backward compatible** with v2.0. Your existing code continues to work.
+SDK 4.0.0 adds cloud mode. Local mode keeps the v3 behavior: the SDK delegates to the `agentsecrets` CLI binary, which resolves secret values from the OS keychain through the local proxy. Cloud mode calls the pinned cloud resolver directly with `{{KEY}}` handles, so the CLI binary and keychain are not needed.
 
-## Recommended Upgrades
+## Choose a mode
 
-### Use Context Managers (Resource Cleanup)
-**Before (v2.x — still works but leaks sockets in long-running services):**
-```python
-client = AgentSecrets()
-response = client.call(...)
-# client never cleaned up
+The SDK stays local by default. A workload token in the environment does not select cloud. Set an explicit mode to route calls to the cloud resolver.
+
+```bash
+export AGENTSECRETS_MODE=cloud
+export AGENTSECRETS_TOKEN=<workload-token>
+export AGENTSECRETS_POP_SEED=<base64-32-byte-ed25519-seed>
 ```
 
-**After (v3.x — recommended):**
+`AGENTSECRETS_USE_CLOUD=1` or `true` works instead of `AGENTSECRETS_MODE=cloud`. The SDK also accepts `AS_AGENT_TOKEN` as a workload token alias. `AGENTSECRETS_MODE` wins over `AGENTSECRETS_USE_CLOUD`, and conflicting values raise `ValueError`.
+
+You can set the mode in Python instead.
+
 ```python
-with AgentSecrets() as client:
-    response = client.call(...)
-# connection pool closed automatically
+from agentsecrets import settings
+
+settings.mode = "cloud"
 ```
 
-### Async Code: Use `AsyncAgentSecrets`
-**Before (v2.x):**
-```python
-client = AgentSecrets()
-response = await client.async_call(...)
-```
+`agentsecrets.call.call()` also takes `mode="cloud"` for a single call. `AgentSecrets.call()` reads `settings.mode`; it has no `mode` parameter.
 
-**After (v3.x — cleaner):**
-```python
-async with AsyncAgentSecrets() as client:
-    response = await client.call(...)  # Note: call, not async_call
-```
+## Cloud mode behavior
 
-### Private Imports
-If you were importing internal modules (bad practice, but some users do):
-```python
-# v2.x
-from agentsecrets.call import call  # ���� �� �� ❌  Broke in v3.0
-from agentsecrets._call import call  # ���� �� �� ❌  Also broke (moved to internal/)
+- Requests go to `https://resolver.agentsecrets.tech/v1/resolve`. No environment variable or config file can move resolution to another host.
+- Requests carry `Authorization: Bearer <workload-token>` and `{{KEY_NAME}}` handles for secret injection. Secret values never enter your Python process.
+- `AGENTSECRETS_POP_SEED` is optional. When set, the SDK signs requests with the 32-byte Ed25519 seed and adds `X-AS-PoP` and `X-AS-PoP-TS` headers. A malformed seed raises `AgentSecretsError` instead of sending the request.
+- Target URLs must use `https://`. `basic` and `query` injection are rejected with `AgentSecretsError`; use local mode for those.
+- `settings.environment`, `settings.workspace`, and `settings.project` are sent as the call scope.
 
-# v3.x (don't do this — use public API)
-from agentsecrets.internal._call import call  # Works but unsupported
-```
+## Public API
 
-## Solution
-Use the public `AgentSecrets` client. If you need lower-level access, file an issue.
+`AgentSecrets` and `AsyncAgentSecrets` remain the public entry points, and context managers still close resources. `await client.call(...)` works on `AsyncAgentSecrets`; `AgentSecrets.async_call(...)` remains for compatibility.
+
+The old private call modules do not exist in v4. Use the public `AgentSecrets` client, or `from agentsecrets.call import call` for the functional API.
